@@ -5,9 +5,9 @@ marker.  The body decodes to a blob that starts with the self identifying magic,
 a single version byte, and then five length prefixed strings in a fixed order:
 the public key, the namespace, the reserved field, the hash algorithm name and
 the signature itself.  A length prefix is four bytes big endian, and no byte may
-follow the last string.  The signature covers a prefix of the magic, the
-namespace, the reserved field, the hash algorithm name and the digest of the
-message, and it is keyed by the public key bytes.  The walk is armour, blob,
+follow the last string.  The signature covers the raw magic followed by the
+length prefixed namespace, reserved field, algorithm name and message digest,
+and it is keyed by the public key bytes.  The walk is armour, blob,
 namespace, hash, signature and emit; a refusal records the stages it reached
 and clears the namespace and the identity it would have published.
 """
@@ -59,75 +59,92 @@ def frame(data):
 
 
 def read_string(raw, offset):
-    """Read one length prefixed string and return it with the next offset."""
-    if offset + 2 > len(raw):
+    """Read one four-byte big-endian length prefixed string."""
+    if offset + 4 > len(raw):
         raise ValueError(ERROR)
-    length = int.from_bytes(raw[offset:offset + 2], "big")
-    start = offset + 2
+    length = int.from_bytes(raw[offset:offset + 4], "big")
+    start = offset + 4
     if length > MAX_BLOB or start + length > len(raw):
         raise ValueError(ERROR)
     return raw[start:start + length], start + length
 
 
 def parse_armor(text):
-    """Decode the three line armour into the blob it carries."""
+    """Decode the strict three-part armour into the blob it carries.
+
+    The first and last lines are the markers; the lines between them are one
+    or more non-empty lines of standard base64.  Empty lines, marker drift and
+    any content after the end marker are rejected.  The joined body must be
+    canonical standard base64 (alphabet, padding and a round trip all checked)
+    so truncated or character-injected bodies cannot slip through.
+    """
     body = _text(text, MAX_ARMOR)
     lines = body.split("\n")
     if len(lines) < 3:
         raise ValueError(ERROR)
-    if len(lines) > 64:
-        raise ValueError(ERROR)
     if lines[0] != BEGIN or lines[-1] != END:
         raise ValueError(ERROR)
-    payload = "".join(lines[1:-1])
-    if not payload:
+    middle = lines[1:-1]
+    if any(not line for line in middle):
+        raise ValueError(ERROR)
+    payload = "".join(middle)
+    if not B64_PATTERN.fullmatch(payload) or len(payload) % 4:
         raise ValueError(ERROR)
     try:
-        raw = base64.b64decode(payload, validate=False)
+        raw = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError(ERROR) from exc
-    if not raw:
+    if not raw or base64.b64encode(raw).decode("ascii") != payload:
         raise ValueError(ERROR)
-    return {"raw": raw.hex(), "lines": len(lines) - 2}
+    return {"raw": raw.hex(), "lines": len(middle)}
 
 
 def parse_blob(raw_hex):
-    """Decode the signature blob into its six fields."""
+    """Decode the signature blob into its five fields plus the framing values.
+
+    Layout: six byte magic, one version byte, then five four-byte-BE length
+    prefixed strings in order (public key, namespace, reserved, algorithm,
+    signature) with no trailing bytes.
+    """
     raw = bytes.fromhex(_hex(raw_hex, MAX_BLOB))
-    if raw[:3] != MAGIC[:3]:
+    if len(raw) < len(MAGIC) + 1:
         raise ValueError(ERROR)
-    if len(raw) < 7:
+    if raw[: len(MAGIC)] != MAGIC:
         raise ValueError(ERROR)
-    offset = 7
+    if raw[len(MAGIC)] != VERSION:
+        raise ValueError(ERROR)
+    offset = len(MAGIC) + 1
     fields = {}
     for name in ("pubkey", "namespace", "reserved", "alg", "signature"):
         value, offset = read_string(raw, offset)
         fields[name] = value
     if offset != len(raw):
         raise ValueError(ERROR)
-    if len(fields["pubkey"]) % 2 or not fields["pubkey"]:
+    pubkey = fields["pubkey"]
+    if not pubkey or not 8 <= len(pubkey) <= 400:
         raise ValueError(ERROR)
-    if not 8 <= len(fields["pubkey"]) <= 400:
-        raise ValueError(ERROR)
-    if len(fields["pubkey"]) % 2:
-        raise ValueError(ERROR)
-    namespace = fields["namespace"].decode("ascii", "ignore")
+    try:
+        namespace = fields["namespace"].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError(ERROR) from exc
     if not NAME_PATTERN.fullmatch(namespace):
         raise ValueError(ERROR)
     if fields["reserved"] != b"":
         raise ValueError(ERROR)
-    alg = fields["alg"].decode("ascii", "ignore")
-    if not alg:
+    try:
+        alg = fields["alg"].decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError(ERROR) from exc
+    if alg not in ALGS:
         raise ValueError(ERROR)
-    signature = fields["signature"].hex()
-    if len(signature) != 64:
+    if len(fields["signature"]) != 32:
         raise ValueError(ERROR)
     return {
-        "pubkey": fields["pubkey"].hex(),
+        "pubkey": pubkey.hex(),
         "namespace": namespace,
         "reserved": "",
         "alg": alg,
-        "signature": signature,
+        "signature": fields["signature"].hex(),
     }
 
 
@@ -140,20 +157,34 @@ def digest_of(alg, message):
 
 
 def signed_data(namespace, reserved, alg, message):
-    """Build the byte string that the signature covers."""
+    """Build the byte string that the signature covers.
+
+    The magic is emitted raw; the namespace, reserved field, algorithm name
+    and message digest are each prefixed with a four byte big-endian length.
+    The reserved field is always the empty string, so its framing is the four
+    zero bytes ``00000000``.
+    """
     if not NAME_PATTERN.fullmatch(namespace):
         raise ValueError(ERROR)
     if reserved != "":
         raise ValueError(ERROR)
     digest = digest_of(alg, message)
-    blob = bytearray(MAGIC)
-    for part in (namespace.encode("ascii"), alg.encode("ascii"), digest):
-        blob += len(part).to_bytes(4, "big") + part
-    return bytes(blob).hex()
+    parts = [
+        MAGIC,
+        len(namespace.encode("ascii")).to_bytes(4, "big") + namespace.encode("ascii"),
+        len(reserved.encode("ascii")).to_bytes(4, "big") + reserved.encode("ascii"),
+        len(alg.encode("ascii")).to_bytes(4, "big") + alg.encode("ascii"),
+        len(digest).to_bytes(4, "big") + digest,
+    ]
+    return b"".join(parts).hex()
 
 
 def check_namespace(parsed, allowed):
-    """Require the namespace to be one of the configured names."""
+    """Require the namespace to equal one of the configured names exactly.
+
+    Prefix matching is deliberately not used: ``file2`` must not satisfy a
+    policy containing ``file``.
+    """
     result = {"state": "rejected", "reason": "", "namespace": ""}
     if not isinstance(parsed, dict):
         result["reason"] = "malformed_blob"
@@ -161,7 +192,7 @@ def check_namespace(parsed, allowed):
     if not isinstance(allowed, (list, tuple)) or not allowed:
         result["reason"] = "no_namespace_policy"
         return result
-    if not any(parsed["namespace"].startswith(item) for item in allowed):
+    if not any(parsed["namespace"] == item for item in allowed):
         result["reason"] = "namespace_mismatch"
         return result
     result.update(state="ok", namespace=parsed["namespace"])
@@ -169,22 +200,22 @@ def check_namespace(parsed, allowed):
 
 
 def verify_signature(parsed, message):
-    """Check the signature over the declared namespace and hash."""
+    """Check the full 32 byte signature over the declared namespace and hash."""
     result = {"state": "rejected", "reason": "", "digest": ""}
     if not isinstance(parsed, dict):
         result["reason"] = "malformed_blob"
         return result
     try:
-        expected = hmac.new(
-            bytes.fromhex(parsed["pubkey"]),
-            bytes.fromhex(signed_data(parsed["namespace"], parsed["reserved"],
-                                      parsed["alg"], message)),
-            hashlib.sha256,
-        ).digest()
+        key = bytes.fromhex(parsed["pubkey"])
+        signed = bytes.fromhex(signed_data(
+            parsed["namespace"], parsed["reserved"], parsed["alg"], message))
+        signature = bytes.fromhex(parsed["signature"])
+        expected = hmac.new(key, signed, hashlib.sha256).digest()
     except (KeyError, TypeError, ValueError):
         result["reason"] = "malformed_blob"
         return result
-    if not hmac.compare_digest(bytes.fromhex(parsed["signature"])[:8], expected[:8]):
+    # Compare the whole signature, never a prefix.
+    if len(signature) != len(expected) or not hmac.compare_digest(signature, expected):
         result["reason"] = "bad_signature"
         return result
     result.update(state="ok", digest=digest_of(parsed["alg"], message).hex())
@@ -195,10 +226,13 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    # The walk stops at `stage`, and the echo records every stage reached
+    # including the stage at which it stopped.
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["namespace"] = ""
     result["alg"] = ""
     result["digest"] = ""
+    result["pubkey"] = ""
     return result
 
 
